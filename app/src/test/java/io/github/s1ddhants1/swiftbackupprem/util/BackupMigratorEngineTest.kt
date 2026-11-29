@@ -251,4 +251,124 @@ class BackupMigratorEngineTest {
         assertEquals(listOf("uid_delta_12345678901234567890"), result3)
         assertEquals("uid_delta_12345678901234567890", uidFile.readText(StandardCharsets.UTF_8).trim())
     }
+
+    private fun createEncryptedAppSlices(
+        dir: File,
+        pkg: String,
+        appTitle: String,
+        dataContent: String,
+        uid: String = sourceUid
+    ) {
+        val key = BackupCrypto.deriveConcealKey(uid)
+        val metaJson = JSONObject().apply {
+            put("packageName", pkg)
+            put("name", appTitle)
+            put("versionCode", 100L)
+            put("versionName", "1.0.0")
+        }
+        val encUid = BackupCrypto.concealEncrypt(uid, key)
+        val encMeta = BackupCrypto.concealEncrypt(metaJson.toString(), key)
+        File(dir, "$pkg.xml").writeText("v1:::$encUid:::$encMeta", StandardCharsets.UTF_8)
+
+        val encExtra = BackupCrypto.concealEncrypt("{\"ssaid\":\"abc_$pkg\"}", key)
+        File(dir, "$pkg.extra").writeText("v1:::$encUid:::$encExtra", StandardCharsets.UTF_8)
+
+        File(dir, "$pkg.app").writeText("APK_$pkg")
+        val encDatBytes = Base64Wrapper.decode(BackupCrypto.concealEncrypt(dataContent, key))
+        File(dir, "$pkg.dat").writeBytes(encDatBytes)
+    }
+
+    @Test
+    fun testMigrateBatchFlatFolder_toPortableStandard() {
+        val packages = listOf(
+            "com.alpha.first" to "Alpha App",
+            "com.whatsapp" to "WhatsApp",
+            "com.whatsapp.w4b" to "WhatsApp Business",
+            "im.vector.app" to "Element"
+        )
+        packages.forEach { (pkg, title) ->
+            createEncryptedAppSlices(sourceDir, pkg, title, "DATA_FOR_$pkg")
+        }
+
+        val found = BackupMigratorEngine.findAppBackupDirs(sourceDir)
+        assertEquals(4, found.size)
+        assertEquals(packages.map { it.first }.sorted(), found.map { it.first }.sorted())
+
+        val config = BackupMigratorEngine.MigrationConfig(
+            sourceDir = sourceDir,
+            sourceUid = sourceUid,
+            targetMode = BackupMigratorEngine.TargetEncryptionMode.PortableStandard,
+            targetDir = outputDir
+        )
+        val result = BackupMigratorEngine.migrate(config)
+        assertTrue(result.success)
+        assertEquals(4, result.totalAppsMigrated)
+
+        packages.forEach { (pkg, title) ->
+            val appOut = File(outputDir, "ExtractedBackups/apps/$pkg")
+            assertTrue("Missing output dir for $pkg", appOut.exists())
+            assertEquals("APK_$pkg", File(appOut, "$pkg.apk").readText(StandardCharsets.UTF_8))
+            assertEquals("DATA_FOR_$pkg", File(appOut, "${pkg}_data.tar").readText(StandardCharsets.UTF_8))
+            val meta = JSONObject(File(appOut, "${pkg}_metadata.json").readText(StandardCharsets.UTF_8))
+            assertEquals(pkg, meta.getString("packageName"))
+            assertEquals(title, meta.getString("name"))
+            assertFalse(meta.getBoolean("isDataEncrypted"))
+            val extras = JSONObject(File(appOut, "${pkg}_extras.json").readText(StandardCharsets.UTF_8))
+            assertEquals("abc_$pkg", extras.getString("ssaid"))
+        }
+    }
+
+    @Test
+    fun testMigrateNestedDirsWithDottedParentAndAppSuffix_toPortableStandard() {
+        val dottedParent = File(sourceDir, "backups.v5").apply { mkdirs() }
+        val backup1 = File(dottedParent, "20261129-001").apply { mkdirs() }
+        val backup2 = File(dottedParent, "20261129-002").apply { mkdirs() }
+        val nestedAppEndingInDotApp = File(sourceDir, "im.vector.app/20261129-003").apply { mkdirs() }
+
+        createEncryptedAppSlices(backup1, "org.first.app", "First App", "DATA_1")
+        createEncryptedAppSlices(backup2, "org.second.app", "Second App", "DATA_2")
+        createEncryptedAppSlices(nestedAppEndingInDotApp, "im.vector.app", "Element", "DATA_3")
+
+        val config = BackupMigratorEngine.MigrationConfig(
+            sourceDir = sourceDir,
+            sourceUid = sourceUid,
+            targetMode = BackupMigratorEngine.TargetEncryptionMode.PortableStandard,
+            targetDir = outputDir
+        )
+        val result = BackupMigratorEngine.migrate(config)
+        assertTrue(result.success)
+        assertEquals(3, result.totalAppsMigrated)
+
+        assertTrue(File(outputDir, "ExtractedBackups/apps/org.first.app/org.first.app_data.tar").exists())
+        assertTrue(File(outputDir, "ExtractedBackups/apps/org.second.app/org.second.app_data.tar").exists())
+        assertTrue(File(outputDir, "ExtractedBackups/apps/im.vector.app/im.vector.app_data.tar").exists())
+    }
+
+    @Test
+    fun testMigrateMultipleVersionsSameApp_toPortableStandard() {
+        val pkg = "com.multi.version"
+        val dir1 = File(sourceDir, "$pkg/20260101-AA").apply { mkdirs() }
+        val dir2 = File(sourceDir, "$pkg/20260201-BB").apply { mkdirs() }
+        createEncryptedAppSlices(dir1, pkg, "Multi V1", "DATA_V1")
+        createEncryptedAppSlices(dir2, pkg, "Multi V2", "DATA_V2")
+
+        val config = BackupMigratorEngine.MigrationConfig(
+            sourceDir = sourceDir,
+            sourceUid = sourceUid,
+            targetMode = BackupMigratorEngine.TargetEncryptionMode.PortableStandard,
+            targetDir = outputDir
+        )
+        val result = BackupMigratorEngine.migrate(config)
+        assertTrue(result.success)
+        assertEquals(2, result.totalAppsMigrated)
+
+        assertEquals(
+            "DATA_V1",
+            File(outputDir, "ExtractedBackups/apps/$pkg/20260101-AA/${pkg}_data.tar").readText(StandardCharsets.UTF_8)
+        )
+        assertEquals(
+            "DATA_V2",
+            File(outputDir, "ExtractedBackups/apps/$pkg/20260201-BB/${pkg}_data.tar").readText(StandardCharsets.UTF_8)
+        )
+    }
 }

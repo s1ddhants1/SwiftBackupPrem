@@ -126,6 +126,7 @@ object BackupMigratorEngine {
 
         val appBackupDirs = findAppBackupDirs(config.sourceDir)
         val folderBackupDirs = findFolderBackupDirs(config.sourceDir)
+        val pkgCounts = appBackupDirs.groupingBy { it.first }.eachCount()
         val totalWork = appBackupDirs.size + folderBackupDirs.size
 
         var completedWork = 0
@@ -140,7 +141,12 @@ object BackupMigratorEngine {
 
         for ((pkgName, backupDir) in appBackupDirs) {
             val backupId = backupDir.name
-            val destBackupDir = if (isPortable) File(appsTargetBase, pkgName) else File(appsTargetBase, "$pkgName/$backupId")
+            val destBackupDir = if (isPortable) {
+                if ((pkgCounts[pkgName] ?: 0) > 1) File(appsTargetBase, "$pkgName/$backupId")
+                else File(appsTargetBase, pkgName)
+            } else {
+                File(appsTargetBase, "$pkgName/$backupId")
+            }
             destBackupDir.mkdirs()
 
             config.onProgress?.invoke(
@@ -226,53 +232,134 @@ object BackupMigratorEngine {
         )
     }
 
+    private val APP_SLICE_EXTENSIONS = setOf("app", "apk", "dat", "extdat", "med", "xml", "extra", "splits", "exp", "libs")
+    private val COMPOUND_EXTENSIONS = setOf("wal.png", "tar.zst", "tar.gz")
+
+    private fun isAppSliceFileName(fileName: String): Boolean {
+        val ext = fileName.substringAfterLast('.', "").lowercase(java.util.Locale.US)
+        return ext in APP_SLICE_EXTENSIONS
+    }
+
+    private fun extractValidPackageFromSlice(fileName: String): String? {
+        if (!isAppSliceFileName(fileName)) return null
+        val cand = fileName.substringBeforeLast('.', "")
+        return cand.takeIf { AppUtils.isValidPackageName(it) }
+    }
+
+    private fun fileBelongsToPackage(fileName: String, pkgName: String): Boolean {
+        if (!fileName.startsWith("$pkgName.")) return false
+        val rest = fileName.removePrefix("$pkgName.")
+        if (!rest.contains('.')) return true
+        return rest.lowercase(java.util.Locale.US) in COMPOUND_EXTENSIONS
+    }
+
+    private fun isConcealBinaryFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 14) return false
+        return try {
+            file.inputStream().use { stream ->
+                val header = ByteArray(2)
+                stream.read(header) == 2 && header[0] == 1.toByte() && header[1] == 2.toByte()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun decryptFramedPayload(
+        parts: List<String>,
+        sourceUid: String,
+        sourceKey: ByteArray
+    ): ByteArray {
+        try {
+            return BackupCrypto.concealDecrypt(parts[2], sourceKey)
+        } catch (primaryError: Throwable) {
+            if (sourceUid != SWIFT_BACKUP_ANONYMOUS_UID) {
+                try {
+                    val anonKey = BackupCrypto.deriveConcealKey(SWIFT_BACKUP_ANONYMOUS_UID)
+                    val uid = String(BackupCrypto.concealDecrypt(parts[1], anonKey), StandardCharsets.UTF_8)
+                    if (uid == SWIFT_BACKUP_ANONYMOUS_UID) {
+                        return BackupCrypto.concealDecrypt(parts[2], anonKey)
+                    }
+                } catch (_: Throwable) {}
+            }
+            throw primaryError
+        }
+    }
+
+    private fun copyOrDecryptRawSlice(
+        file: File,
+        dest: File,
+        sourceKey: ByteArray,
+        shouldDecrypt: Boolean
+    ) {
+        if (shouldDecrypt) {
+            try {
+                if (isConcealBinaryFile(file)) {
+                    val rawBytes = file.readBytes()
+                    val decBytes = BackupCrypto.concealDecryptRawBytes(rawBytes, sourceKey)
+                    dest.writeBytes(decBytes)
+                    return
+                }
+            } catch (_: Throwable) {}
+        }
+        file.copyTo(dest, overwrite = true)
+    }
+
     fun findAppBackupDirs(sourceDir: File): List<Pair<String, File>> {
         val results = mutableListOf<Pair<String, File>>()
 
-        fun isBackupDir(dir: File): Boolean {
-            val files = dir.listFiles() ?: return false
-            return files.any { f ->
-                f.name.endsWith(".app") || f.name.endsWith(".apk") || f.name.endsWith(".dat") ||
-                        f.name.endsWith(".extdat") || f.name.endsWith(".med") || f.name.endsWith(".xml") ||
-                        f.name.endsWith(".extra") || f.name.endsWith(".splits")
-            }
-        }
+        sourceDir.walkTopDown()
+            .onEnter { it.name != "ExtractedBackups" }
+            .maxDepth(20)
+            .filter { it.isDirectory }
+            .forEach { dir ->
+                val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+                val sliceFiles = files.filter { isAppSliceFileName(it.name) }
+                if (sliceFiles.isEmpty()) return@forEach
 
-        sourceDir.walkTopDown().maxDepth(20).filter { it.isDirectory }.forEach { dir ->
-            if (isBackupDir(dir)) {
-                val parentPkg = dir.parentFile?.name ?: ""
-                val pkgName = if (AppUtils.isValidPackageName(parentPkg)) {
-                    parentPkg
-                } else if (AppUtils.isValidPackageName(dir.name)) {
-                    dir.name
-                } else {
-                    val slice = dir.listFiles()?.firstOrNull { f ->
-                        f.name.endsWith(".app") || f.name.endsWith(".apk") || f.name.endsWith(".dat") ||
-                                f.name.endsWith(".xml") || f.name.endsWith(".extra") || f.name.endsWith(".splits")
+                val slicePackages = sliceFiles
+                    .mapNotNull { extractValidPackageFromSlice(it.name) }
+                    .distinct()
+                    .sorted()
+
+                if (slicePackages.isNotEmpty()) {
+                    slicePackages.forEach { pkgName ->
+                        results.add(pkgName to dir)
                     }
-                    val cand = slice?.name?.substringBeforeLast('.') ?: dir.name
-                    if (AppUtils.isValidPackageName(cand)) cand else (if (cand.contains('.')) cand else dir.name)
-                }
-                if (pkgName.isNotBlank()) {
-                    results.add(pkgName to dir)
+                } else {
+                    val parentPkg = dir.parentFile?.name ?: ""
+                    val pkgName = when {
+                        AppUtils.isValidPackageName(dir.name) -> dir.name
+                        AppUtils.isValidPackageName(parentPkg) -> parentPkg
+                        else -> {
+                            val cand = sliceFiles.first().name.substringBeforeLast('.')
+                            if (cand.contains('.')) cand else dir.name
+                        }
+                    }
+                    if (pkgName.isNotBlank()) {
+                        results.add(pkgName to dir)
+                    }
                 }
             }
-        }
 
-        return results.distinctBy { it.second.absolutePath }
+        return results.distinctBy { it.first to it.second.absolutePath }
     }
 
     fun findFolderBackupDirs(sourceDir: File): List<File> {
         val results = mutableListOf<File>()
 
-        sourceDir.walkTopDown().maxDepth(20).filter { it.isDirectory }.forEach { dir ->
-            val hasFolderSlices = dir.listFiles()?.any {
-                it.name.startsWith("folder-base.") || it.name == "metadata.json" || it.name.endsWith(".fld") || it.name.endsWith(".flm")
-            } == true
-            if (dir.name.startsWith("Folder-") || hasFolderSlices) {
-                results.add(dir)
+        sourceDir.walkTopDown()
+            .onEnter { it.name != "ExtractedBackups" }
+            .maxDepth(20)
+            .filter { it.isDirectory }
+            .forEach { dir ->
+                val hasFolderSlices = dir.listFiles()?.any {
+                    it.isFile && (it.name.startsWith("folder-base.") || it.name == "metadata.json" || it.name.endsWith(".fld") || it.name.endsWith(".flm"))
+                } == true
+                if (dir.name.startsWith("Folder-") || hasFolderSlices) {
+                    results.add(dir)
+                }
             }
-        }
 
         return results.distinctBy { it.absolutePath }
     }
@@ -296,7 +383,15 @@ object BackupMigratorEngine {
         error: (String) -> Unit
     ): Boolean {
         try {
-            val files = backupDir.listFiles() ?: return false
+            val allFiles = (backupDir.listFiles() ?: return false).filter { it.isFile }
+            val matchingPkgFiles = allFiles.filter { fileBelongsToPackage(it.name, pkgName) }
+            val files = if (matchingPkgFiles.isNotEmpty()) {
+                matchingPkgFiles
+            } else {
+                val hasOtherPackages = allFiles.any { extractValidPackageFromSlice(it.name) != null }
+                if (hasOtherPackages) emptyList() else allFiles
+            }
+            if (files.isEmpty()) return false
             var appName = pkgName
             var versionCode = 1L
             var versionName = "1.0"
@@ -326,11 +421,11 @@ object BackupMigratorEngine {
 
             val extraFile = files.firstOrNull { it.name.endsWith(".extra") }
             if (extraFile != null && extraFile.length() > 0) {
-                attempt("decrypt .extra payload", silent = true) {
+                try {
                     val extraText = extraFile.readText(StandardCharsets.UTF_8)
                     val parts = extraText.split(":::").filter { it.isNotBlank() }
                     if (parts.size >= 3) {
-                        val decBytes = BackupCrypto.concealDecrypt(parts[2], sourceKey)
+                        val decBytes = decryptFramedPayload(parts, sourceUid, sourceKey)
                         val decompJson = BackupCrypto.decompressZstdOrRaw(decBytes, classLoader)
                         if (decompJson != null) {
                             val j = JSONObject(decompJson)
@@ -352,24 +447,32 @@ object BackupMigratorEngine {
                         destExtra.setReadable(true, false)
                         destExtra.setWritable(true, false)
                     }
+                } catch (t: Throwable) {
+                    log("Warning: failed to decrypt ${extraFile.name}: ${t.message}")
                 }
             }
 
             val xmlFile = files.firstOrNull { it.name.endsWith(".xml") }
             if (xmlFile != null && xmlFile.length() > 0) {
-                attempt("decrypt .xml metadata", silent = true) {
-                    val xmlText = xmlFile.readText(StandardCharsets.UTF_8)
-                    val parts = xmlText.split(":::").filter { it.isNotBlank() }
-                    if (parts.size >= 3) {
-                        val decBytes = BackupCrypto.concealDecrypt(parts[2], sourceKey)
-                        val decStr = String(decBytes, StandardCharsets.UTF_8)
-                        existingMetaJson = JSONObject(decStr)
-                        existingMetaJson.let { meta ->
-                            if (meta.has("name")) appName = meta.optString("name", appName)
-                            if (meta.has("versionCode")) versionCode = meta.optLong("versionCode", versionCode)
-                            if (meta.has("versionName")) versionName = meta.optString("versionName", versionName)
+                try {
+                    val xmlText = xmlFile.readText(StandardCharsets.UTF_8).trim()
+                    if (xmlText.startsWith("{")) {
+                        existingMetaJson = JSONObject(xmlText)
+                    } else {
+                        val parts = xmlText.split(":::").filter { it.isNotBlank() }
+                        if (parts.size >= 3) {
+                            val decBytes = decryptFramedPayload(parts, sourceUid, sourceKey)
+                            val decStr = String(decBytes, StandardCharsets.UTF_8)
+                            existingMetaJson = JSONObject(decStr)
                         }
                     }
+                    existingMetaJson?.let { meta ->
+                        if (meta.has("name")) appName = meta.optString("name", appName)
+                        if (meta.has("versionCode")) versionCode = meta.optLong("versionCode", versionCode)
+                        if (meta.has("versionName")) versionName = meta.optString("versionName", versionName)
+                    }
+                } catch (t: Throwable) {
+                    log("Warning: failed to decrypt ${xmlFile.name}: ${t.message}")
                 }
             }
 
@@ -378,21 +481,24 @@ object BackupMigratorEngine {
                     val isSbaCandidate = file.name.endsWith(".dat") || file.name.endsWith(".extdat")
                             || file.name.endsWith(".med") || file.name.endsWith(".splits")
                     val destFile = if (isPortable && isSbaCandidate && Sba1Parser.isSba1File(file)) {
-                        processSba1ForPortable(file, destBackupDir, pkgName)
+                        processSba1ForPortable(
+                            file = file,
+                            destDir = destBackupDir,
+                            baseName = "${pkgName}${portableSuffix(file.name)}",
+                            sourceUid = sourceUid,
+                            pkgNameForKey = pkgName,
+                            log = log
+                        )
+                    } else if (!isPortable && targetUid == null && isSbaCandidate && Sba1Parser.isSba1File(file)) {
+                        val dest = File(destBackupDir, file.name)
+                        repackageOrCopySba1Unencrypted(file, dest, sourceUid, pkgName, log)
+                        dest
                     } else {
                         val destFileName = if (isPortable) resolvePortableFileName(pkgName, file.name) else file.name
                         val dest = File(destBackupDir, destFileName)
-                        if (targetUid == null && (file.name.endsWith(".dat") || file.name.endsWith(".extdat") || file.name.endsWith(".med"))) {
-                            try {
-                                val rawBytes = file.readBytes()
-                                val decBytes = BackupCrypto.concealDecryptRawBytes(rawBytes, sourceKey)
-                                dest.writeBytes(decBytes)
-                            } catch (_: Throwable) {
-                                file.copyTo(dest, overwrite = true)
-                            }
-                        } else {
-                            file.copyTo(dest, overwrite = true)
-                        }
+                        val shouldDecrypt = targetUid == null &&
+                            (file.name.endsWith(".dat") || file.name.endsWith(".extdat") || file.name.endsWith(".med"))
+                        copyOrDecryptRawSlice(file, dest, sourceKey, shouldDecrypt)
                         dest
                     }
                     destFile.setReadable(true, false)
@@ -432,8 +538,12 @@ object BackupMigratorEngine {
                                 put("${prefix}SBVersionCodeRequired", 580L)
                                 put("${prefix}SBVersionNameRequired", "v4.2.3")
                             } else {
-                                put("is${capPrefix}Encrypted", false)
-                                remove("${prefix}EncryptionMethod")
+                                val stillEncrypted = Sba1Parser.isSba1File(sliceFile) &&
+                                    (Sba1Parser.parse(sliceFile)?.header?.isEncrypted == true)
+                                put("is${capPrefix}Encrypted", stillEncrypted)
+                                if (!stillEncrypted) {
+                                    remove("${prefix}EncryptionMethod")
+                                }
                             }
                         }
                     }
@@ -502,7 +612,7 @@ object BackupMigratorEngine {
         error: (String) -> Unit
     ): Boolean {
         try {
-            val files = folderDir.listFiles() ?: return false
+            val files = (folderDir.listFiles() ?: return false).filter { it.isFile }
             val cleanId = folderName.removePrefix("Folder-").ifBlank { "custom_folder" }
             var sourcePath = "/storage/emulated/0"
             var displayName = folderName
@@ -511,11 +621,11 @@ object BackupMigratorEngine {
 
             val flmFile = files.firstOrNull { it.name.endsWith(".flm") }
             if (flmFile != null && flmFile.length() > 0) {
-                attempt("decrypt .flm manifest", silent = true) {
+                try {
                     val rawFlmText = flmFile.readText(StandardCharsets.UTF_8)
                     val parts = rawFlmText.split(":::").filter { it.isNotBlank() }
                     if (parts.size >= 3) {
-                        val decBytes = BackupCrypto.concealDecrypt(parts[2], sourceKey)
+                        val decBytes = decryptFramedPayload(parts, sourceUid, sourceKey)
                         val decompJson = BackupCrypto.decompressZstdOrRaw(decBytes, classLoader)
                         if (decompJson != null) {
                             val j = JSONObject(decompJson)
@@ -535,37 +645,30 @@ object BackupMigratorEngine {
                         destFlm.setReadable(true, false)
                         destFlm.setWritable(true, false)
                     }
+                } catch (t: Throwable) {
+                    log("Warning: failed to decrypt ${flmFile.name}: ${t.message}")
                 }
             }
 
             files.forEach { file ->
                 if (!file.name.endsWith(".flm") && file.name != "metadata.json") {
                     val destFile = if (isPortable && file.name == "folder-base.fld" && Sba1Parser.isSba1File(file)) {
-                        val info = Sba1Parser.parse(file)
-                        if (info != null && !info.header.isEncrypted) {
-                            val ext = if (info.header.isZstdCompressed) ".tar.zst" else ".tar"
-                            val dest = File(destFolderDir, "$folderName$ext")
-                            Sba1Parser.extractFirstEntryPayload(file, dest)
-                            dest
-                        } else {
-                            val dest = File(destFolderDir, "$folderName.sba")
-                            file.copyTo(dest, overwrite = true)
-                            dest
-                        }
+                        processSba1ForPortable(
+                            file = file,
+                            destDir = destFolderDir,
+                            baseName = folderName,
+                            sourceUid = sourceUid,
+                            pkgNameForKey = null,
+                            log = log
+                        )
+                    } else if (!isPortable && targetUid == null && file.name == "folder-base.fld" && Sba1Parser.isSba1File(file)) {
+                        val dest = File(destFolderDir, file.name)
+                        repackageOrCopySba1Unencrypted(file, dest, sourceUid, null, log)
+                        dest
                     } else {
                         val destFileName = if (isPortable && file.name == "folder-base.fld") "$folderName.tar" else file.name
                         val dest = File(destFolderDir, destFileName)
-                        if (targetUid == null && file.name == "folder-base.fld") {
-                            try {
-                                val rawBytes = file.readBytes()
-                                val decBytes = BackupCrypto.concealDecryptRawBytes(rawBytes, sourceKey)
-                                dest.writeBytes(decBytes)
-                            } catch (_: Throwable) {
-                                file.copyTo(dest, overwrite = true)
-                            }
-                        } else {
-                            file.copyTo(dest, overwrite = true)
-                        }
+                        copyOrDecryptRawSlice(file, dest, sourceKey, targetUid == null && file.name == "folder-base.fld")
                         dest
                     }
                     destFile.setReadable(true, false)
@@ -639,20 +742,62 @@ object BackupMigratorEngine {
         else -> fileName
     }
 
-    private fun processSba1ForPortable(file: File, destDir: File, pkgName: String): File {
+    private fun processSba1ForPortable(
+        file: File,
+        destDir: File,
+        baseName: String,
+        sourceUid: String,
+        pkgNameForKey: String?,
+        log: (String) -> Unit
+    ): File {
         val info = Sba1Parser.parse(file)
-        val suffix = portableSuffix(file.name)
-
-        if (info != null && !info.header.isEncrypted) {
+        if (info != null) {
             val ext = if (info.header.isZstdCompressed) ".tar.zst" else ".tar"
-            val dest = File(destDir, "${pkgName}$suffix$ext")
-            Sba1Parser.extractFirstEntryPayload(file, dest)
-            return dest
+            val dest = File(destDir, "$baseName$ext")
+            if (!info.header.isEncrypted) {
+                Sba1Parser.extractFirstEntryPayload(file, dest)
+                return dest
+            }
+            val entry = info.entries.firstOrNull()
+            val key = if (entry != null) SbaCrypto.resolveArchiveKey(info.header, sourceUid, pkgNameForKey) else null
+            if (entry != null && key != null) {
+                val ok = try {
+                    SbaCrypto.decryptEntryToFile(file, info.header, entry, 0, key, dest)
+                } finally {
+                    key.fill(0)
+                }
+                if (ok) return dest
+            }
+            log("Warning: could not decrypt SBA1 archive ${file.name}; copied as $baseName.sba")
         }
 
-        val dest = File(destDir, "${pkgName}$suffix.sba")
+        val dest = File(destDir, "$baseName.sba")
         file.copyTo(dest, overwrite = true)
         return dest
+    }
+
+    private fun repackageOrCopySba1Unencrypted(
+        file: File,
+        dest: File,
+        sourceUid: String,
+        pkgNameForKey: String?,
+        log: (String) -> Unit
+    ) {
+        val info = Sba1Parser.parse(file)
+        if (info != null && info.header.isEncrypted) {
+            val entry = info.entries.firstOrNull()
+            val key = if (entry != null) SbaCrypto.resolveArchiveKey(info.header, sourceUid, pkgNameForKey) else null
+            if (entry != null && key != null) {
+                val ok = try {
+                    SbaCrypto.repackageDecryptedToUnencryptedSba1(file, info.header, entry, 0, key, dest)
+                } finally {
+                    key.fill(0)
+                }
+                if (ok) return
+            }
+            log("Warning: could not decrypt SBA1 archive ${file.name}; copied as-is")
+        }
+        file.copyTo(dest, overwrite = true)
     }
 
     private fun portableSuffix(fileName: String): String = when {
@@ -691,7 +836,20 @@ object BackupMigratorEngine {
             val version: Int,
             val headerSize: Int,
             val compressionMethod: Int,
-            val encryptionMethod: Int
+            val encryptionMethod: Int,
+            val flags: Int = 0,
+            val creationTime: Long = 0L,
+            val compressionLevel: Int = 0,
+            val kdfMethod: Int = 0,
+            val kdfIterations: Int = 0,
+            val keyCheck: ByteArray = ByteArray(16),
+            val salt: ByteArray = ByteArray(16),
+            val nonceSeed: ByteArray = ByteArray(16),
+            val macMethod: Int = 0,
+            val macLength: Int = 0,
+            val chunkSize: Int = 0,
+            val kdfMemoryKiB: Int = 0,
+            val kdfParallelism: Int = 0
         ) {
             val isEncrypted: Boolean get() = encryptionMethod != 0
             val isZstdCompressed: Boolean get() = compressionMethod == 1
@@ -709,7 +867,8 @@ object BackupMigratorEngine {
             val payloadOffset: Long,
             val storedSize: Long,
             val compressedSize: Long,
-            val tarSize: Long
+            val tarSize: Long,
+            val entryFlags: Int = 0
         )
 
         data class SbaArchiveInfo(
@@ -773,14 +932,56 @@ object BackupMigratorEngine {
             val expectedSize = if (version == 1) V1_HEADER_SIZE else V2_HEADER_SIZE
             if (headerSize != expectedSize) return null
 
-            raf.readInt()
-            raf.readLong()
+            val flags = raf.readInt()
+            val creationTime = raf.readLong()
 
             val compressionMethod = raf.readUnsignedShort()
-            raf.readUnsignedShort()
+            val compressionLevel = raf.readUnsignedShort()
             val encryptionMethod = raf.readUnsignedShort()
+            val kdfMethod = raf.readUnsignedShort()
+            val kdfIterations = raf.readUnsignedShort()
+            raf.readUnsignedShort()
+            raf.readUnsignedShort()
+            raf.readUnsignedShort()
 
-            return SbaHeader(version, headerSize, compressionMethod, encryptionMethod)
+            val keyCheck = ByteArray(16).also { raf.readFully(it) }
+            val salt = ByteArray(16).also { raf.readFully(it) }
+            val nonceSeed = ByteArray(16).also { raf.readFully(it) }
+
+            val macMethod = raf.readUnsignedShort()
+            val macLength = raf.readUnsignedShort()
+            val chunkSize = raf.readInt()
+
+            val kdfMemoryKiB: Int
+            val kdfParallelism: Int
+            if (version == 1) {
+                raf.readInt()
+                kdfMemoryKiB = if (encryptionMethod == 0) 0 else 16384
+                kdfParallelism = if (encryptionMethod == 0) 0 else 1
+            } else {
+                kdfMemoryKiB = raf.readInt()
+                kdfParallelism = raf.readUnsignedShort()
+            }
+
+            return SbaHeader(
+                version = version,
+                headerSize = headerSize,
+                compressionMethod = compressionMethod,
+                encryptionMethod = encryptionMethod,
+                flags = flags,
+                creationTime = creationTime,
+                compressionLevel = compressionLevel,
+                kdfMethod = kdfMethod,
+                kdfIterations = kdfIterations,
+                keyCheck = keyCheck,
+                salt = salt,
+                nonceSeed = nonceSeed,
+                macMethod = macMethod,
+                macLength = macLength,
+                chunkSize = chunkSize,
+                kdfMemoryKiB = kdfMemoryKiB,
+                kdfParallelism = kdfParallelism
+            )
         }
 
         private fun parseFooter(raf: RandomAccessFile, fileSize: Long, headerVersion: Int): SbaFooter? {
@@ -853,12 +1054,13 @@ object BackupMigratorEngine {
                 val storedSize = readLong64BE(indexBytes, offset + 16)
                 val compressedSize = readLong64BE(indexBytes, offset + 24)
                 val tarSize = readLong64BE(indexBytes, offset + 32)
+                val entryFlags = readInt32BE(indexBytes, offset + 40)
                 val nameLength = readUShort16BE(indexBytes, offset + 44)
                 val nameStart = offset + (if (indexVersion >= 2) 108 else 84)
                 if (nameStart + nameLength > indexBytes.size) return null
 
                 val name = String(indexBytes, nameStart, nameLength, Charsets.UTF_8)
-                entries.add(SbaEntry(name, entryHeaderOffset, payloadOffset, storedSize, compressedSize, tarSize))
+                entries.add(SbaEntry(name, entryHeaderOffset, payloadOffset, storedSize, compressedSize, tarSize, entryFlags))
                 offset = nameStart + nameLength
             }
 
